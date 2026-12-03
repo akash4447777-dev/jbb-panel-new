@@ -10,7 +10,7 @@
     "start": "node server.js",
     "dev": "node tools/build.js && node --watch server.js",
     "health": "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>r.text()).then(console.log)\"",
-    "test": "node --test test/*.test.js",
+    "test": "node --test test/build.test.js && node --test test/css.test.js test/server.test.js",
     "test:build": "node --test test/build.test.js",
     "test:css": "node --test test/css.test.js",
     "test:server": "node --test test/server.test.js",

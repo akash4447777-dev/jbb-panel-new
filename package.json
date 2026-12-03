@@ -1,25 +1,27 @@
 {
   "name": "jbb-panel",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "description": "JBB PANEL — workers, advances, expenses, income, settlements, attendance, budgets",
   "main": "server.js",
   "scripts": {
+    "build": "node tools/build.js",
+    "prestart": "node tools/build.js",
     "start": "node server.js",
-    "dev": "node --watch server.js",
+    "dev": "node tools/build.js && node --watch server.js",
     "health": "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>r.text()).then(console.log)\"",
-    "test": "node test/panel.js && node test/pg.js && node test/smoke.js",
-    "test:offline": "node test/panel.js",
-    "test:cloud": "node test/smoke.js",
-    "test:pg": "node test/pg.js",
-    "test:panel": "node test/panel.js",
-    "test:lint": "node -e \"const fs=require('fs');['core','accounting','views-people','views-money','views-reports','boot'].forEach(f=>require('child_process').execFileSync(process.execPath,['--check','js/'+f+'.js']));console.log('all js files parse')\""
+    "test": "node --test test/*.test.js",
+    "test:build": "node --test test/build.test.js",
+    "test:css": "node --test test/css.test.js",
+    "test:server": "node --test test/server.test.js",
+    "test:styles": "node tools/check-styles.mjs"
   },
   "engines": {
     "node": ">=18"
   },
-  "license": "UNLICENSED",
-  "optionalDependencies": {
-    "pg": "^8.13.0"
-  }
+  "devDependencies": {
+    "@sparticuz/chromium": "131.0.1",
+    "puppeteer-core": "23.11.1"
+  },
+  "license": "UNLICENSED"
 }

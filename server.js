@@ -1,773 +1,652 @@
 "use strict";
 /**
- * JBB PANEL — backend
- * Zero-dependency Node.js server for the JBB labor/advance panel.
+ * JBB PANEL — server
  *
- *   POST /auth/login  { id, password }        -> { token, user:{id,name,role}, status }
- *   POST /auth/logout                          -> { ok }
- *   GET  /auth/me                              -> { user }
- *   GET  /data                                 -> { data, ver, me }
- *   PUT  /data         { base, data }          -> { ver } | 409 { conflict:true, data, ver }
- *   GET  /api/health                            -> { ok, ver, uptime }
+ * Same data and same API as the original panel (Supabase table `kv` + the
+ * hash-chained `crm_audit` ledger), tuned for speed:
  *
- * Storage: ./data/store.json (atomic write). Override with DATA_FILE env var.
+ *   • static files are served gzip/brotli-compressed, with ETag and immutable
+ *     caching for fingerprinted assets
+ *   • the dataset and the user list are kept in memory as short-lived,
+ *     consistent snapshots (row + its signed audit seal together), so opening
+ *     a screen or polling for changes never re-downloads ~350 KB from the DB
+ *   • writes always go through the audited `crm_secure_commit` RPC, exactly as
+ *     before — nothing is ever written without an audit entry
+ *
+ * Environment (same names as the old deployment, so values can be copied over):
+ *   SUPABASE_URL, SUPABASE_KEY      service-role key. Without them the server
+ *                                   runs in local/demo mode on ./data/store.json
+ *   AUTH_SECRET                     32+ random characters (signs login tokens)
+ *   AUDIT_SIGNING_KEY               32+ random characters (signs audit entries)
+ *   OWNER                           Gmail/mobile allowed to create the first account
+ *   PORT, HOST, PUBLIC_URL, API_KEY optional
  */
 
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
 
-const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.HOST || "0.0.0.0";
+const E = process.env;
+const PORT = Number(E.PORT || 3000);
+const HOST = E.HOST || "0.0.0.0";
 const ROOT = __dirname;
-const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, "data");
-const DATA_FILE = process.env.DATA_FILE || path.join(DATA_DIR, "store.json");
-const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const MAX_BODY = 8 * 1024 * 1024; // 8 MB
+const PUB = path.join(ROOT, "public");
+const FD = path.join(ROOT, "files");
+const DATA_DIR = E.DATA_DIR || path.join(ROOT, "data");
+const SU = (E.SUPABASE_URL || "").replace(/\/$/, "");
+const SK = E.SUPABASE_KEY || "";
+const HAS_DB = !!(SU && SK) && E.STORE_MODE !== "file";
+const OWNER = String(E.OWNER || "").trim().toLowerCase();
+const API_KEY = E.API_KEY || "";
+const BASE = (E.PUBLIC_URL || "").replace(/\/$/, "");
+const SNAP_TTL_MS = Number(E.SNAP_TTL_MS || 1500);
+const USERS_TTL_MS = Number(E.USERS_TTL_MS || 3000);
+const MAX_BODY = 40e6;
+
+const SC = require("./server/security-core.cjs");
 
 /* ------------------------------------------------------------------ *
- * helpers
+ * secrets: required with Supabase, auto-generated for local/demo mode
  * ------------------------------------------------------------------ */
-function nowIso() {
-  return new Date().toISOString();
+function localSecret(name) {
+  if (E[name] && E[name].length >= 32) return E[name];
+  if (HAS_DB) return E[name] || "";
+  const file = path.join(DATA_DIR, name.toLowerCase() + ".key");
+  try {
+    const v = fs.readFileSync(file, "utf8").trim();
+    if (v.length >= 32) return v;
+  } catch (e) {}
+  const v = crypto.randomBytes(32).toString("hex");
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(file, v, { mode: 0o600 });
+  } catch (e) {
+    console.warn("[boot] could not persist " + name + ":", e.message);
+  }
+  return v;
 }
-
-function sha256(s) {
-  return crypto.createHash("sha256").update(String(s)).digest("hex");
-}
-
-function hmac(secret, s) {
-  return crypto.createHmac("sha256", secret).update(String(s)).digest("base64url");
-}
-
-function b64(o) {
-  return Buffer.from(JSON.stringify(o)).toString("base64url");
-}
-
-function unb64(s) {
-  return JSON.parse(Buffer.from(String(s), "base64url").toString("utf8"));
-}
+const SECRET = localSecret("AUTH_SECRET");
+const AUDIT_KEY = localSecret("AUDIT_SIGNING_KEY");
 
 /* ------------------------------------------------------------------ *
- * store
+ * storage
  * ------------------------------------------------------------------ */
-let SECRET = process.env.JBB_SECRET || "";
+const dbh = () => {
+  const h = { apikey: SK, "Content-Type": "application/json" };
+  if (SK.startsWith("eyJ")) h.Authorization = "Bearer " + SK;
+  return h;
+};
 
-function seedData() {
-  const today = new Date();
-  const iso = (d) => new Date(d).toISOString().slice(0, 10);
-  const back = (n) => iso(new Date(today.getTime() - n * 86400000));
+const { demoSeed } = require("./server/demo-seed.cjs");
 
-  return {
-    w: [
-      { id: 1, n: "Ramesh Kumar", c: "1", wg: 550, r: "Mason", ph: "9810012345", em: "ramesh@example.com" },
-      { id: 2, n: "Suresh Yadav", c: "1", wg: 500, r: "Helper", ph: "9810012346", em: "" },
-      { id: 3, n: "Mahesh Singh", c: "2", wg: 600, r: "Carpenter", ph: "9810012347", em: "" },
-      { id: 4, n: "Anil Sharma", c: "2", wg: 480, r: "Helper", ph: "9810012348", em: "" },
-      { id: 5, n: "Vijay Verma", c: "1", wg: 0, r: "Painter", ph: "9810012349", em: "" }
-    ],
-    adv: [
-      { id: 1, d: back(9), w: 1, t: "g", amt: 5000, note: "Ghar ke liye" },
-      { id: 2, d: back(7), w: 2, t: "g", amt: 3000, note: "Medical" },
-      { id: 3, d: back(5), w: 3, t: "g", amt: 7500, note: "School fees" },
-      { id: 4, d: back(3), w: 1, t: "r", amt: 2000, note: "Wapas kiya" },
-      { id: 5, d: back(2), w: 4, t: "g", amt: 2500, note: "Travel" }
-    ],
-    ex: [
-      { id: 1, no: 1, d: back(10), v: "Sharma Cement Store", cat: "Material", c: "1", amt: 48500, ds: "INV-2201" },
-      { id: 2, no: 2, d: back(6), v: "Gupta Steel", cat: "Material", c: "1", amt: 72500, ds: "INV-2233" },
-      { id: 3, no: 3, d: back(4), v: "Truck Rentals", cat: "Transport", c: "2", amt: 12500, ds: "TR-118" }
-    ],
-    inc: [
-      { id: 1, no: 1, d: back(8), v: "Mehra Builders", cat: "Contract", c: "1", amt: 150000, ds: "RC-551" },
-      { id: 2, no: 2, d: back(2), v: "Sunrise Infra", cat: "Contract", c: "2", amt: 92000, ds: "RC-560" }
-    ],
-    mp: [],
-    fa: [],
-    sh: [],
-    nl: {},
-    a: {},
-    t: [],
-    s: [],
-    cos: [
-      { m: "JBB CONSTRUCTIONS", n: "JBB Constructions", x: 0 },
-      { m: "JBB INFRA", n: "JBB Infra", x: 0 }
-    ],
-    bud: {
-      cat: { Material: 200000, Transport: 50000, Salary: 150000 },
-      mgr: [250000, 150000]
-    }
-  };
-}
-
-function freshStore() {
-  return {
-    ver: 0,
-    data: seedData(),
-    users: {},
-    createdAt: nowIso(),
-    updatedAt: nowIso()
-  };
-}
-
-let store = freshStore();
-
-/* ------------------------------------------------------------------ *
- * persistence: "file" (default, local/VPS) or "postgres" (cloud)
- *
- * Postgres keeps ONE row holding the whole JSON document, matching the file
- * semantics exactly: reads are served from memory, every write replaces the
- * document and bumps ver. This keeps the API contract identical on every host
- * and avoids a schema migration.
- *
- *   DATABASE_URL=postgres://...  -> postgres mode
- *   STORE_MODE=postgres|file     -> force a mode
- * ------------------------------------------------------------------ */
-const STORE_MODE =
-  process.env.STORE_MODE ||
-  (process.env.DATABASE_URL || process.env.POSTGRES_URL ? "postgres" : "file");
-const PG_URL = process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
-const PG_TABLE = process.env.PG_TABLE || "jbb_store";
-
-let pool = null;
-let pgReady = false;
-
-/* Roles written by the previous server were Title-Case ("Admin"/"Manager").
-   The panel keys everything off lower-case super/admin/manager, so old stores
-   would leave the owner without super powers. Map in place, never drop a user. */
-const ROLE_MAP = { admin: "super", super: "super", manager: "admin", user: "manager", staff: "manager" };
-const STATUS_MAP = { disabled: "blocked", blocked: "blocked", pending: "pending", active: "active" };
-
-function migrateUsers(users) {
-  for (const key of Object.keys(users)) {
-    const u = users[key];
-    if (!u || typeof u !== "object") { delete users[key]; continue; }
-    const rawRole = String(u.role || "").trim();
-    const role = ROLE_MAP[rawRole.toLowerCase()] || (rawRole === "Admin" ? "super" : "manager");
-    u.role = role;
-    u.status = STATUS_MAP[String(u.status || "active").toLowerCase()] || "active";
-    if (!u.ver) u.ver = 1;
-    if (!u.id) u.id = key;
-  }
-  /* guarantee exactly one super admin exists so the panel is never locked out */
-  const all = Object.keys(users).map(k => users[k]);
-  if (all.length && !all.some(u => u.role === "super")) {
-    const oldest = all.slice().sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")))[0];
-    oldest.role = "super";
-    oldest.status = "active";
-  }
-  return users;
-}
-
-function normalise(parsed) {
-  const data = parsed.data && typeof parsed.data === "object" ? parsed.data : seedData();
-  return {
-    ver: Number(parsed.ver) || 0,
-    data,
-    users: migrateUsers(parsed.users && typeof parsed.users === "object" ? parsed.users : {}),
-    createdAt: parsed.createdAt || nowIso(),
-    updatedAt: parsed.updatedAt || nowIso()
-  };
-}
-
-/* ---------------- file backend ---------------- */
-function loadStoreFile() {
-  try {
-    const raw = fs.readFileSync(DATA_FILE, "utf8");
-    store = normalise(JSON.parse(raw));
-    return store;
-  } catch (e) {
-    if (e.code !== "ENOENT") console.error("[store] load failed:", e.message, "— starting from seed");
-    store = freshStore();
-    persistFile();
-    return store;
-  }
-}
-
-function persistFile() {
-  try {
-    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    const tmp = DATA_FILE + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
-    fs.renameSync(tmp, DATA_FILE);
-  } catch (e) {
-    console.error("[store] persist failed:", e.message);
-  }
-}
-
-/* ---------------- postgres backend ----------------
- * Tuned for free managed Postgres (Neon, Supabase, Aiven):
- *  - free tiers suspend compute when idle, so every connection attempt is
- *    retried with backoff instead of failing the boot
- *  - the first query after a suspend pays a wake-up cost, so query timeouts
- *    are generous
- *  - any DB failure degrades to file storage rather than taking the app down,
- *    and a "degraded" flag is exposed on /api/health so it is visible
- * ------------------------------------------------------------------ */
-let dbDegraded = false;
-let dbLastError = null;
-
-function pgClient() {
-  if (!pgReady) {
-    console.error(
-      "[store] DATABASE_URL is set but the 'pg' package is not installed.\n" +
-        "        Run: npm install pg    (or set STORE_MODE=file)"
-    );
-    return null;
-  }
-  return pool;
-}
-
-function pgInit() {
-  try {
-    const { Pool } = require("pg");
-    const needsSsl = !/localhost|127\.0\.0\.1|sslmode=disable/.test(PG_URL);
-    pool = new Pool({
-      connectionString: PG_URL,
-      ssl: needsSsl ? { rejectUnauthorized: false } : false,
-      max: Number(process.env.PG_POOL_MAX || 3),
-      // free tiers can take seconds to wake from suspend
-      connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 15000),
-      idleTimeoutMillis: 30000,
-      query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 20000),
-      keepAlive: true
-    });
-    // never let a background socket error crash the process
-    pool.on("error", (e) => {
-      dbDegraded = true;
-      dbLastError = e.message;
-      console.error("[store] postgres pool error:", e.message);
-    });
-    pgReady = true;
-    return true;
-  } catch (e) {
-    console.error("[store] could not load pg:", e.message);
-    return false;
-  }
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function withPgRetry(label, fn, attempts) {
-  const tries = attempts || Number(process.env.PG_RETRIES || 4);
-  let lastErr;
-  for (let i = 1; i <= tries; i++) {
+function makeFileStore() {
+  const FILE = path.join(DATA_DIR, "store.json");
+  const SEED = path.join(DATA_DIR, "demo-seed.json");
+  let doc = null;
+  const load = () => {
+    if (doc) return doc;
     try {
-      const out = await fn();
-      dbDegraded = false;
-      return out;
+      doc = JSON.parse(fs.readFileSync(FILE, "utf8"));
     } catch (e) {
-      lastErr = e;
-      dbLastError = e.message;
-      const transient =
-        /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|terminating connection|Connection terminated|timeout|starting up|too many clients/i.test(
-          e.message
-        );
-      if (i === tries || !transient) break;
-      const wait = Math.min(1000 * 2 ** (i - 1), 8000);
-      console.error("[store] " + label + " failed (" + e.message + "), retry " + i + "/" + (tries - 1) + " in " + wait + "ms");
-      await sleep(wait);
+      doc = { kv: {}, audit: [], head: "" };
     }
-  }
-  dbDegraded = true;
-  throw lastErr;
-}
-
-async function loadStorePg() {
-  if (!pgInit()) {
-    console.error("[store] falling back to file storage");
-    return loadStoreFile();
-  }
-  try {
-    await withPgRetry("connect", async () => {
-      await pool.query(
-        `CREATE TABLE IF NOT EXISTS ${PG_TABLE} (
-           id         integer PRIMARY KEY DEFAULT 1,
-           doc        jsonb   NOT NULL,
-           updated_at timestamptz NOT NULL DEFAULT now(),
-           CONSTRAINT ${PG_TABLE}_single_row CHECK (id = 1)
-         )`
-      );
-    });
-
-    const r = await withPgRetry("load", () => pool.query(`SELECT doc FROM ${PG_TABLE} WHERE id = 1`));
-
-    if (!r.rows.length) {
-      store = freshStore();
-      await withPgRetry("seed", () =>
-        pool.query(`INSERT INTO ${PG_TABLE} (id, doc) VALUES (1, $1)`, [JSON.stringify(store)])
-      );
-      console.log("[store] postgres: seeded a new document");
-      return store;
+    return doc;
+  };
+  const save = () => {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(doc));
+    fs.renameSync(tmp, FILE);
+  };
+  /* first boot: create the dataset + the signed baseline the panel expects */
+  const seed = () => {
+    const d = load();
+    if (d.kv.data) return;
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(SEED, "utf8"));
+    } catch (e) {
+      data = demoSeed();
     }
-    store = normalise(r.rows[0].doc);
-    dbDegraded = false;
-    console.log(
-      "[store] postgres: loaded (ver " + store.ver + ", users " + Object.keys(store.users).length + ")"
-    );
-    return store;
-  } catch (e) {
-    console.error("[store] postgres unavailable after retries:", e.message);
-    console.error("[store] serving from file storage; existing DB rows are untouched");
-    return loadStoreFile();
-  }
+    const put = (key, value, action) => {
+      const stateText = SC.canonical(value);
+      const event = {
+        id: crypto.randomUUID(), stream: key, at: new Date().toISOString(),
+        actor: { id: "system", name: "Local demo seed", role: "super" }, action, changes: [],
+        stateHash: SC.hash(stateText), previousHead: d.head || ""
+      };
+      const eventText = SC.canonical(event);
+      const mac = SC.mac(eventText, AUDIT_KEY);
+      const hash = SC.hash((d.head || "") + "\n" + eventText + "\n" + mac);
+      d.kv[key] = { ver: 1, value: JSON.parse(stateText) };
+      d.audit.push({ seq: d.audit.length + 1, stream: key, recorded_at: new Date().toISOString(), event_text: eventText, event_mac: mac, prev_hash: d.head || "", hash });
+      d.head = hash;
+    };
+    put("data", { __crmEnvelope: 1, data, security: { thresholds: {}, approvals: [] } }, "local-seed");
+    put("users", { list: [] }, "local-seed");
+    save();
+    console.log("[store] file mode: seeded demo data (" + (data.w || []).length + " workers, " + (data.adv || []).length + " advances)");
+  };
+  const pick = (row, cols) => {
+    const out = {};
+    for (const c of String(cols || "").split(",")) if (c && c in row) out[c] = row[c];
+    return out;
+  };
+  const dbGet = async (key, cols) => {
+    const row = load().kv[key];
+    return row ? pick(row, cols) : null;
+  };
+  const json = (o) => ({ ok: true, status: 200, json: async () => o, text: async () => JSON.stringify(o) });
+  /* a tiny stand-in for the handful of PostgREST calls the panel makes */
+  const fetcher = async (url, opt = {}) => {
+    const u = new URL(url);
+    const p = u.pathname.replace(/^\/rest\/v1\//, "");
+    const q = u.searchParams;
+    const method = String(opt.method || "GET").toUpperCase();
+    const d = load();
+    if (p === "kv" && method === "GET") {
+      const row = d.kv[q.get("key").replace(/^eq\./, "")];
+      return json(row ? [pick(row, q.get("select"))] : []);
+    }
+    if (p === "crm_audit_head") return json([{ hash: d.head || "" }]);
+    if (p === "crm_audit" && method === "GET") {
+      let rows = d.audit.slice();
+      if (q.get("stream")) rows = rows.filter(r => r.stream === q.get("stream").replace(/^eq\./, ""));
+      if (q.get("seq")) {
+        const m = /^(lt|gt|eq)\.(\d+)$/.exec(q.get("seq"));
+        const n = m ? +m[2] : NaN;
+        rows = m ? rows.filter(r => (m[1] === "lt" ? r.seq < n : m[1] === "gt" ? r.seq > n : r.seq === n)) : [];
+      }
+      rows.sort((a, b) => ((q.get("order") || "").includes("desc") ? b.seq - a.seq : a.seq - b.seq));
+      const limit = Number(q.get("limit") || 0);
+      return json(limit ? rows.slice(0, limit) : rows);
+    }
+    if (p === "rpc/crm_secure_commit" && method === "POST") {
+      const a = JSON.parse(opt.body);
+      const current = d.kv[a.p_key] ? d.kv[a.p_key].ver : 0;
+      const previous = d.head || "";
+      const event = JSON.parse(a.p_event_text);
+      if (event.previousHead !== previous) return json({ ok: false, conflict: true, headConflict: true, ver: current });
+      if (current !== a.p_base) return json({ ok: false, conflict: true, ver: current });
+      const next = current + 1;
+      d.kv[a.p_key] = { ver: next, value: JSON.parse(a.p_state_text) };
+      const hash = SC.hash(previous + "\n" + a.p_event_text + "\n" + a.p_mac);
+      d.audit.push({ seq: d.audit.length + 1, stream: a.p_key, recorded_at: new Date().toISOString(), event_text: a.p_event_text, event_mac: a.p_mac, prev_hash: previous, hash });
+      d.head = hash;
+      save();
+      return json({ ok: true, ver: next, head: hash });
+    }
+    return { ok: false, status: 404, json: async () => [], text: async () => "not found" };
+  };
+  return { dbGet, fetcher, seed, url: "http://file.local" };
 }
 
-async function persistPg() {
-  const c = pgClient();
-  if (!c) return;
-  try {
-    await withPgRetry(
-      "persist",
-      () =>
-        c.query(
-          `INSERT INTO ${PG_TABLE} (id, doc, updated_at) VALUES (1, $1, now())
-           ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc, updated_at = now()`,
-          [JSON.stringify(store)]
-        ),
-      Math.min(Number(process.env.PG_RETRIES || 4), 3)
-    );
-  } catch (e) {
-    // last resort: keep the write on local disk so it is not lost
-    console.error("[store] postgres persist failed, writing to disk as a safety net:", e.message);
-    persistFile();
-  }
+function makeSupabaseStore() {
+  const httpFetch = (url, opt) => fetch(url, Object.assign({ signal: AbortSignal.timeout(20000) }, opt));
+  const dbGet = async (key, cols) => {
+    const r = await httpFetch(`${SU}/rest/v1/kv?key=eq.${key}&select=${cols}`, { headers: dbh() });
+    if (!r.ok) throw new Error("DB read failed " + r.status + " " + (await r.text()).slice(0, 150));
+    return (await r.json())[0] || null;
+  };
+  return { dbGet, fetcher: httpFetch, seed: () => {}, url: SU };
 }
 
-/* ---------------- dispatchers ---------------- */
-function loadStore() {
-  if (STORE_MODE !== "postgres") return loadStoreFile();
-  // synchronous callers (boot) get the seed; boot() awaits the async load
-  return store;
-}
+const STORE = HAS_DB ? makeSupabaseStore() : makeFileStore();
+const { dbGet } = STORE;
 
-function persist() {
-  if (STORE_MODE !== "postgres") return persistFile();
-  // fire-and-forget: the response must not wait on disk, but errors are logged
-  persistPg().catch((e) => console.error("[store] persist error:", e.message));
-}
+const baseSecurity = require("./server/security-service.cjs")({
+  url: STORE.url, headers: dbh, dbGet, key: AUDIT_KEY, fetcher: STORE.fetcher
+});
 
 /* ------------------------------------------------------------------ *
- * tokens  (stateless, HMAC signed)
+ * consistent snapshots
+ *
+ * A row and the audit entry that seals it are always read together and cached
+ * together, so a stale row can never be compared against a newer seal.
  * ------------------------------------------------------------------ */
-function issueToken(user) {
-  const payload = { sub: user.id, role: user.role, ver: user.ver || 1, exp: Date.now() + TOKEN_TTL_MS };
-  const body = b64(payload);
-  return body + "." + hmac(SECRET, body);
+function snapshot(ttl, load) {
+  let value = null, at = 0, inflight = null, force = false, gen = 0;
+  return {
+    async get() {
+      if (value && !force && Date.now() - at < ttl) return value;
+      if (!inflight) {
+        const g = gen;
+        inflight = (async () => {
+          try {
+            const v = await load();
+            if (g === gen) { value = v; at = Date.now(); force = false; }
+            return v;
+          } catch (e) {
+            if (!value) throw e;
+            console.error("[snapshot] refresh failed, serving the last good copy:", e.message);
+            force = false;
+            return value;
+          } finally {
+            inflight = null;
+          }
+        })();
+      }
+      return inflight;
+    },
+    fresh() { force = true; },
+    invalidate() { gen++; value = null; at = 0; force = true; },
+    peek: () => value
+  };
 }
 
-function readToken(tok) {
-  if (!tok || typeof tok !== "string") return null;
-  const i = tok.lastIndexOf(".");
-  if (i < 1) return null;
-  const body = tok.slice(0, i);
-  const sig = tok.slice(i + 1);
-  const expect = hmac(SECRET, body);
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expect);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  let payload;
-  try {
-    payload = unb64(body);
-  } catch (e) {
-    return null;
+const dataSnap = snapshot(SNAP_TTL_MS, async () => {
+  const row = await dbGet("data", "ver,value");
+  const sealed = await baseSecurity.checkStored("data", row, true);
+  const last = await baseSecurity.latest("data");
+  return { row, sealed, last };
+});
+
+const usersSnap = snapshot(USERS_TTL_MS, async () => {
+  const r = await dbGet("users", "ver,value");
+  const sealed = await baseSecurity.checkStored("users", r, true);
+  return { ver: r ? r.ver : 0, list: r ? (r.value.list || []) : [], sealed, row: r };
+});
+
+const SECURITY = Object.assign({}, baseSecurity, {
+  async readData(user) {
+    const s = await dataSnap.get();
+    if (!s.sealed && !SC.isSuper(user)) SC.fail(503, "Security baseline missing. Super Admin must initialize Security Center before access.");
+    return { row: s.row, env: SC.unpack(s.row?.value) };
+  },
+  async latest(stream) {
+    if (stream === "data") return (await dataSnap.get()).last;
+    return baseSecurity.latest(stream);
+  },
+  async commit(stream, base, value, user, action, changes, extra) {
+    const r = await baseSecurity.commit(stream, base, value, user, action, changes, extra);
+    const snap = stream === "users" ? usersSnap : dataSnap;
+    if (r && r.ok) snap.invalidate();
+    else if (r && (r.conflict || r.headConflict)) snap.fresh();
+    return r;
+  },
+  async mutate(user, action, fn) {
+    const r = await baseSecurity.mutate(user, action, fn);
+    dataSnap.invalidate();
+    return r;
+  },
+  async restore(user, seq, index) {
+    const r = await baseSecurity.restore(user, seq, index);
+    dataSnap.invalidate();
+    return r;
   }
-  if (!payload || !payload.exp || payload.exp < Date.now()) return null;
-  const user = store.users[payload.sub];
-  if (!user) return null;
-  /* a stale ver means the account was blocked, removed or re-passworded since this
-     token was issued — that token must stop working immediately */
-  if ((payload.ver || 1) !== (user.ver || 1)) return null;
-  return user;
+});
+
+/* ------------------------------------------------------------------ *
+ * users / auth
+ * ------------------------------------------------------------------ */
+async function users() { return usersSnap.get(); }
+
+async function saveUsers(mut, actor = null, action = "account-registration") {
+  for (let i = 0; i < 6; i++) {
+    usersSnap.invalidate();
+    const u = await users();
+    if (u.list.length && !u.sealed && !SC.isSuper(actor)) SC.fail(503, "Super Admin must initialize the security baseline first.");
+    const list = JSON.parse(JSON.stringify(u.list));
+    const res = mut(list);
+    if (res && res.err) return res;
+    const ids = new Set([...u.list.map(x => x.id), ...list.map(x => x.id)]);
+    const changes = [];
+    for (const id of ids) {
+      const old = u.list.find(x => x.id === id), next = list.find(x => x.id === id);
+      if (!SC.equal(old, next)) changes.push({ collection: "users", id, company: "", before: old ? pub(old) : null, after: next ? pub(next) : null, credentialChanged: !!(old && next && (old.h !== next.h || old.salt !== next.salt)) });
+    }
+    const result = await SECURITY.commit("users", u.ver, { list }, actor, action, changes);
+    if (result.ok) { usersSnap.invalidate(); return res; }
+  }
+  throw new Error("Users busy, try again");
 }
+
+const normId = s => {
+  s = String(s || "").trim().toLowerCase();
+  if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(s)) return { em: s };
+  const d = s.replace(/\D/g, "");
+  return d.length >= 10 ? { ph: d.slice(-10) } : null;
+};
+const findU = (list, id) => {
+  const n = normId(id);
+  return n ? list.find(u => (n.em && u.em === n.em) || (n.ph && u.ph === n.ph)) : null;
+};
+const hp = (p, s) => crypto.scryptSync(String(p), s, 32).toString("hex");
+const pub = SC.pub;
+const sign = s => crypto.createHmac("sha256", SECRET).update(s).digest("hex");
+const same = SC.safeEqual;
+const mkTok = u => {
+  const b = u.id + "." + (Date.now() + 30 * 864e5) + "." + (u.av || 0);
+  return b + "." + sign(b);
+};
+const isOwner = u => !!(OWNER && u && ((u.em && u.em === OWNER) || (u.ph && OWNER.replace(/\D/g, "").slice(-10) === u.ph)));
+async function auth(req) {
+  const t = String(req.headers.authorization || "").replace(/^Bearer /, "");
+  const p = t.split(".");
+  if (SECRET.length < 32 || p.length !== 4 || !same(sign(p.slice(0, 3).join(".")), p[3]) || +p[1] < Date.now()) return null;
+  const us = await users();
+  const u = us.list.find(x => x.id === p[0]);
+  if (!us.sealed && !(u?.role === "super" && isOwner(u))) return null;
+  return u && u.status === "active" && String(u.av || 0) === p[2] ? u : null;
+}
+
+const tries = new Map();
+const blocked = k => { const t = tries.get(k); return t && t.n >= 6 && Date.now() - t.t < 6e5; };
+const fail = k => { const t = tries.get(k) || { n: 0, t: 0 }; t.n++; t.t = Date.now(); tries.set(k, t); };
+
+/* ------------------------------------------------------------------ *
+ * sending (email / WhatsApp / SMS) — unchanged from the old server
+ * ------------------------------------------------------------------ */
+const has = {
+  email: () => !!(E.BREVO_API_KEY || (E.SMTP_USER && E.SMTP_PASS)),
+  whatsapp: () => !!(E.WA_TOKEN && E.WA_PHONE_ID),
+  sms: () => !!(E.TWILIO_SID && E.TWILIO_TOKEN && E.TWILIO_FROM && BASE)
+};
+async function email(d) {
+  if (E.BREVO_API_KEY) {
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "api-key": E.BREVO_API_KEY, "Content-Type": "application/json", accept: "application/json" }, body: JSON.stringify({ sender: { name: d.company, email: E.BREVO_SENDER || E.SMTP_USER }, to: [{ email: d.to, name: d.name }], subject: `${d.company} - Advance statement ${d.month}`, textContent: d.text, attachment: [{ name: d.filename, content: d.pdf }] }) });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.message || "Brevo error " + r.status); }
+    return;
+  }
+  const t = require("nodemailer").createTransport({ host: E.SMTP_HOST || "smtp.gmail.com", port: +(E.SMTP_PORT || 465), secure: +(E.SMTP_PORT || 465) === 465, auth: { user: E.SMTP_USER, pass: E.SMTP_PASS } });
+  await t.sendMail({ from: `"${d.company}" <${E.SMTP_USER}>`, to: d.to, subject: `${d.company} - Advance statement ${d.month}`, text: d.text, attachments: [{ filename: d.filename, content: Buffer.from(d.pdf, "base64"), contentType: "application/pdf" }] });
+}
+async function whatsapp(d) {
+  const g = "https://graph.facebook.com/v20.0/" + E.WA_PHONE_ID, h = { Authorization: "Bearer " + E.WA_TOKEN }, fd = new FormData();
+  fd.append("messaging_product", "whatsapp");
+  fd.append("type", "application/pdf");
+  fd.append("file", new Blob([Buffer.from(d.pdf, "base64")], { type: "application/pdf" }), d.filename);
+  let r = await fetch(g + "/media", { method: "POST", headers: h, body: fd }), j = await r.json();
+  if (!j.id) throw new Error((j.error && j.error.message) || "WhatsApp upload failed");
+  const m = E.WA_TEMPLATE
+    ? { type: "template", template: { name: E.WA_TEMPLATE, language: { code: E.WA_LANG || "en" }, components: [{ type: "header", parameters: [{ type: "document", document: { id: j.id, filename: d.filename } }] }, { type: "body", parameters: [d.name, d.month, String(Math.round(d.amount))].map(text => ({ type: "text", text })) }] } }
+    : { type: "document", document: { id: j.id, filename: d.filename, caption: d.text } };
+  r = await fetch(g + "/messages", { method: "POST", headers: { ...h, "Content-Type": "application/json" }, body: JSON.stringify({ messaging_product: "whatsapp", to: d.to, ...m }) });
+  j = await r.json();
+  if (j.error) throw new Error(j.error.message);
+}
+async function sms(d) {
+  const t = crypto.randomBytes(12).toString("hex");
+  fs.mkdirSync(FD, { recursive: true });
+  fs.writeFileSync(path.join(FD, t + ".pdf"), Buffer.from(d.pdf, "base64"));
+  const p = new URLSearchParams({ To: "+" + d.to, From: E.TWILIO_FROM, Body: `${d.company}: ${d.month} advance baaki Rs ${Math.round(d.amount)}. Statement: ${BASE}/f/${t}.pdf` });
+  const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${E.TWILIO_SID}/Messages.json`, { method: "POST", headers: { Authorization: "Basic " + Buffer.from(E.TWILIO_SID + ":" + E.TWILIO_TOKEN).toString("base64") }, body: p }), j = await r.json();
+  if (j.code || j.error_message) throw new Error(j.message || j.error_message);
+}
+const CH = { email, whatsapp, sms };
 
 /* ------------------------------------------------------------------ *
  * http plumbing
  * ------------------------------------------------------------------ */
+const H = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "Content-Type,x-api-key,Authorization",
+  "Access-Control-Allow-Methods": "GET,POST,PUT,OPTIONS"
+};
+
 function send(res, code, body, headers) {
-  const h = Object.assign(
-    {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff"
-    },
-    headers || {}
-  );
-  const payload = typeof body === "string" ? body : JSON.stringify(body);
+  const req = res.req || {};
+  let payload = typeof body === "string" ? body : JSON.stringify(body);
+  const h = Object.assign({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", Vary: "Accept-Encoding" }, H, headers || {});
+  if (code === 204) { res.writeHead(code, h); return res.end(); }
+  const ae = String((req.headers && req.headers["accept-encoding"]) || "");
+  if (Buffer.byteLength(payload) > 1024 && /\bgzip\b/.test(ae)) {
+    payload = zlib.gzipSync(Buffer.from(payload), { level: 6 });
+    h["Content-Encoding"] = "gzip";
+  }
+  h["Content-Length"] = Buffer.byteLength(payload);
   res.writeHead(code, h);
-  res.end(payload);
+  res.end(req.method === "HEAD" ? undefined : payload);
 }
 
 function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on("data", (c) => {
-      size += c.length;
-      if (size > MAX_BODY) {
-        reject(Object.assign(new Error("Payload too large"), { status: 413 }));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => {
-      if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-      } catch (e) {
-        reject(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
-      }
-    });
-    req.on("error", reject);
+  return new Promise((ok, no) => {
+    let b = "";
+    req.on("data", d => { b += d; if (b.length > MAX_BODY) { no(new Error("Too large")); req.destroy(); } });
+    req.on("end", () => { try { ok(b ? JSON.parse(b) : {}); } catch (e) { no(e); } });
+    req.on("error", no);
   });
 }
+/* parsed once per request, so a route can peek at the body before handing it on */
+const body = req => req.__body || (req.__body = readBody(req));
 
-function bearer(req) {
-  const h = req.headers.authorization || "";
-  const m = /^Bearer\s+(.+)$/i.exec(h);
-  return m ? m[1].trim() : "";
-}
+const securityRoutes = require("./server/security-routes.cjs")({ service: SECURITY, dbGet, users, saveUsers, out: (res, c, o) => send(res, c, o), body });
+const statementRoutes = require("./server/statements-routes.cjs")({ service: SECURITY, out: (res, c, o) => send(res, c, o), body, saveUsers });
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
-  ".woff2": "font/woff2"
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8"
 };
+const COMPRESSIBLE = new Set([".html", ".js", ".mjs", ".css", ".json", ".webmanifest", ".svg", ".txt"]);
+const zipCache = new Map();
 
 function serveStatic(req, res, pathname) {
-  let rel = decodeURIComponent(pathname);
+  let rel;
+  try { rel = decodeURIComponent(pathname); } catch (e) { return send(res, 400, { error: "Bad request" }); }
   if (rel === "/" || rel === "") rel = "/index.html";
-  const file = path.normalize(path.join(ROOT, rel));
-  if (!file.startsWith(ROOT + path.sep) || file.includes("..")) {
-    return send(res, 403, { error: "Forbidden" });
-  }
-  // never expose the store or server source
-  const base = path.basename(file);
-  if (file.startsWith(DATA_DIR) || base === "server.js" || base.endsWith(".tmp")) {
-    return send(res, 404, { error: "Not found" });
-  }
+  const file = path.normalize(path.join(PUB, rel));
+  if (!file.startsWith(PUB + path.sep) || rel.split("/").some(seg => seg.startsWith("."))) return send(res, 403, { error: "Forbidden" });
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) return send(res, 404, { error: "Not found" });
-    res.writeHead(200, {
-      "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream",
-      "Content-Length": st.size,
-      "Cache-Control": "no-cache",
-      "X-Content-Type-Options": "nosniff"
-    });
-    fs.createReadStream(file).pipe(res);
-  });
-}
-
-/* ------------------------------------------------------------------ *
- * auth routes
- * ------------------------------------------------------------------ */
-function normId(v) {
-  return String(v == null ? "" : v).trim().toLowerCase();
-}
-
-function checkPassword(user, password) {
-  const got = sha256(user.salt + ":" + password);
-  const a = Buffer.from(got);
-  const b = Buffer.from(user.hash);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
-function setPassword(user, password) {
-  user.salt = crypto.randomBytes(16).toString("hex");
-  user.hash = sha256(user.salt + ":" + password);
-}
-
-async function handleLogin(req, res) {
-  const body = await readBody(req);
-  const id = normId(body.id);
-  const password = String(body.password == null ? "" : body.password);
-  if (!id || !password) return send(res, 400, { error: "Gmail/Mobile number aur password dono chahiye" });
-  if (id.length > 190) return send(res, 400, { error: "Login id bahut lamba hai" });
-  if (password.length < 4) return send(res, 400, { error: "Password kam se kam 4 characters ka hona chahiye" });
-
-  let user = store.users[id];
-  if (!user) {
-    // First sign-in provisions the Super Admin; everyone after must be approved.
-    const firstUser = Object.keys(store.users).length === 0;
-    user = {
-      id,
-      name: id.includes("@") ? id.split("@")[0] : id,
-      role: firstUser ? "super" : "manager",
-      status: firstUser ? "active" : "pending",
-      ver: 1,
-      createdAt: nowIso(),
-      lastLoginAt: null
+    const ext = path.extname(file).toLowerCase();
+    const etag = `"${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}"`;
+    /* fingerprinted assets never change under the same URL */
+    const immutable = /\.[0-9a-f]{8,}\.(js|css)$/.test(file) || rel.startsWith("/vendor/");
+    const headers = {
+      "Content-Type": MIME[ext] || "application/octet-stream",
+      ETag: etag,
+      "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-cache",
+      "X-Content-Type-Options": "nosniff",
+      Vary: "Accept-Encoding"
     };
-    setPassword(user, password);
-    store.users[id] = user;
-    persist();
-    if (!firstUser) {
-      return send(res, 403, { error: "Aapki request Super Admin ke paas hai. Approve hone par login chalega." });
+    if (req.headers["if-none-match"] === etag) { res.writeHead(304, headers); return res.end(); }
+    const accept = String(req.headers["accept-encoding"] || "");
+    const enc = COMPRESSIBLE.has(ext) ? (/\bbr\b/.test(accept) ? "br" : /\bgzip\b/.test(accept) ? "gzip" : "") : "";
+    if (!enc) {
+      headers["Content-Length"] = st.size;
+      res.writeHead(200, headers);
+      return req.method === "HEAD" ? res.end() : fs.createReadStream(file).pipe(res);
     }
-  } else {
-    if (!checkPassword(user, password)) return send(res, 401, { error: "Gmail/number ya password galat hai" });
-    if (user.status === "pending") {
-      return send(res, 403, { error: "Aapki request Super Admin ke paas hai. Approve hone par login chalega." });
+    const key = file + "|" + enc;
+    let z = zipCache.get(key);
+    if (!z || z.mtimeMs !== st.mtimeMs || z.size !== st.size) {
+      const raw = fs.readFileSync(file);
+      const buf = enc === "br"
+        ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+        : zlib.gzipSync(raw, { level: 6 });
+      z = { mtimeMs: st.mtimeMs, size: st.size, buf };
+      zipCache.set(key, z);
     }
-    if (user.status !== "active") return send(res, 403, { error: "Ye account band hai. Super Admin se baat karein." });
-  }
-
-  user.lastLoginAt = nowIso();
-  persist();
-
-  return send(res, 200, {
-    token: issueToken(user),
-    status: user.status || "active",
-    user: publicUser(user)
+    headers["Content-Encoding"] = enc;
+    headers["Content-Length"] = z.buf.length;
+    res.writeHead(200, headers);
+    if (req.method === "HEAD") return res.end();
+    res.end(z.buf);
   });
 }
 
 /* ------------------------------------------------------------------ *
- * data routes
+ * routes
  * ------------------------------------------------------------------ */
-function requireUser(req, res) {
-  const user = readToken(bearer(req));
-  if (!user) {
-    send(res, 401, { error: "Login required" });
-    return null;
-  }
-  if (user.status && user.status !== "active") {
-    send(res, 403, { error: "Account band hai" });
-    return null;
-  }
-  return user;
-}
+const PUBLIC_FILE = /^\/(index\.html|sw\.js|manifest\.webmanifest|icon\.svg|assets\/[\w.-]+|vendor\/[\w.-]+)$/;
+const app = http.createServer(async (req, res) => {
+  try {
+    const u = req.url.split("?")[0].replace(/\/+$/, "") || "/";
+    const M = req.method.toUpperCase();
 
-function publicUser(u) {
-  return { id: u.id, name: u.name, role: u.role, status: u.status };
-}
+    if (M === "OPTIONS") { res.writeHead(204, H); return res.end(); }
 
-/* ------------------------------------------------------------------ *
- * user admin (Super Admin only) — panel calls GET /users, POST /users/act
- * ------------------------------------------------------------------ */
-function requireSuper(req, res) {
-  const user = requireUser(req, res);
-  if (!user) return null;
-  if (user.role !== "super") {
-    send(res, 403, { error: "Sirf Super Admin user manage kar sakta hai" });
-    return null;
-  }
-  return user;
-}
+    /* public liveness probe — also used by the keep-alive workflow */
+    if (M === "GET" && u === "/api/health") {
+      return send(res, 200, { ok: true, store: HAS_DB ? "supabase" : "file", demo: !HAS_DB, uptime: Math.round(process.uptime()), dataCached: !!dataSnap.peek(), usersCached: !!usersSnap.peek() });
+    }
+    if (M === "GET" && u === "/health" && API_KEY && req.headers["x-api-key"] === API_KEY) {
+      return send(res, 200, { ok: true, email: has.email(), whatsapp: has.whatsapp(), sms: has.sms() });
+    }
+    if (M === "GET" && /^\/f\/[a-f0-9]{24}\.pdf$/.test(u)) {
+      const f = path.join(FD, path.basename(u));
+      if (!fs.existsSync(f)) return send(res, 404, { error: "Not found" });
+      res.writeHead(200, { "Content-Type": "application/pdf", ...H });
+      return res.end(fs.readFileSync(f));
+    }
+    if (M === "GET" && u === "/auth/status") {
+      return send(res, 200, { server: true, storage: true, store: HAS_DB ? "supabase" : "file", owner: !!OWNER, securityVersion: 15, securityConfigured: SECRET.length >= 32 && AUDIT_KEY.length >= 32, demo: !HAS_DB });
+    }
+    if ((u.startsWith("/auth/") || u.startsWith("/security") || u.startsWith("/statements") || u.startsWith("/data")) && (SECRET.length < 32 || AUDIT_KEY.length < 32)) {
+      return send(res, 503, { error: "Set AUTH_SECRET and a separate AUDIT_SIGNING_KEY (32+ random characters each); apply migrations/015_security.sql." });
+    }
+    /* No database configured: the file store below stands in for Supabase, so
+       every route keeps working (local/demo mode). Nothing is blocked here. */
 
-function handleGetUsers(req, res) {
-  const me = requireSuper(req, res);
-  if (!me) return;
-  const users = Object.keys(store.users)
-    .map(k => store.users[k])
-    .sort((a, b) => String(a.id).localeCompare(String(b.id)))
-    .map(u => Object.assign(publicUser(u), { createdAt: u.createdAt || null, lastLoginAt: u.lastLoginAt || null }));
-  return send(res, 200, { users, me: publicUser(me) });
-}
+    if (M === "POST" && u === "/auth/register") {
+      const d = await body(req), n = normId(d.id);
+      if (!n) return send(res, 400, { error: "Sahi Gmail ya 10 digit mobile number likho" });
+      if (String(d.password || "").length < 6) return send(res, 400, { error: "Password kam se kam 6 akshar ka ho" });
+      const name = String(d.name || "").trim().slice(0, 40) || "User";
+      const r = await saveUsers(list => {
+        if (findU(list, d.id)) return { err: "Ye Gmail / number pehle se registered hai" };
+        const first = !list.length;
+        if (first && HAS_DB && !isOwner(n)) return { err: "Pehla account sirf owner ka ho sakta hai. Render mein OWNER set karo." };
+        const salt = crypto.randomBytes(8).toString("hex");
+        list.push({ id: crypto.randomBytes(6).toString("hex"), name, ...n, salt, h: hp(d.password, salt), role: first ? "super" : "admin", status: first ? "active" : "pending", at: new Date().toISOString() });
+        return { ok: true, status: first ? "active" : "pending" };
+      });
+      return r.err ? send(res, 400, { error: r.err }) : send(res, 200, r);
+    }
 
-async function handleUserAct(req, res) {
-  const me = requireSuper(req, res);
-  if (!me) return;
-  const body = await readBody(req);
-  const uid = normId(body.uid || body.id);
-  const act = String(body.act || "");
-  const target = store.users[uid];
-  if (!target) return send(res, 404, { error: "User nahi mila" });
-  if (uid === me.id && (act === "block" || act === "remove")) {
-    return send(res, 400, { error: "Apne aap ko block ya remove nahi kar sakte" });
-  }
-  if (act === "approve") { target.status = "active"; if (!target.role || target.role === "manager") target.role = "admin"; }
-  else if (act === "block") target.status = "blocked";
-  else if (act === "unblock") target.status = "active";
-  else if (act === "remove") delete store.users[uid];
-  else if (act === "role") {
-    const role = String(body.role || "");
-    if (!["super", "admin", "manager"].includes(role)) return send(res, 400, { error: "Role galat hai" });
-    if (uid === me.id && role !== "super") return send(res, 400, { error: "Apna Super Admin role nahi hata sakte" });
-    target.role = role;
-  } else return send(res, 400, { error: "Act samajh nahi aaya" });
+    if (M === "POST" && u === "/auth/login") {
+      const d = await body(req), k = (req.socket.remoteAddress || "") + "|" + String(d.id).toLowerCase();
+      if (blocked(k)) return send(res, 429, { error: "Bahut galat try. 10 minute baad dobara karo." });
+      const us = await users(), x = findU(us.list, d.id);
+      if (!x || !same(hp(d.password || "", x.salt), x.h)) { fail(k); return send(res, 401, { error: "Gmail/number ya password galat hai" }); }
+      if (!us.sealed && !(x.role === "super" && isOwner(x))) return send(res, 403, { error: "Super Admin must initialize Security Center first." });
+      if (x.status === "pending") return send(res, 403, { error: "Aapki request Super Admin ke paas hai. Approve hone par login chalega." });
+      if (x.status !== "active") return send(res, 403, { error: "Ye account band hai. Super Admin se baat karo." });
+      tries.delete(k);
+      return send(res, 200, { token: mkTok(x), user: pub(x) });
+    }
 
-  /* bumping ver invalidates tokens issued before a block/removal */
-  if (act === "block" || act === "remove") target.ver = (target.ver || 1) + 1;
-  persist();
-  return send(res, 200, { ok: true, user: store.users[uid] ? publicUser(store.users[uid]) : null });
-}
+    /* The panel itself (page, bundle, libraries, service worker) is public;
+       everything below this line — every byte of data — needs a login. */
+    if ((M === "GET" || M === "HEAD") && (u === "/" || PUBLIC_FILE.test(u))) return serveStatic(req, res, u);
 
-async function handlePassword(req, res) {
-  const user = requireUser(req, res);
-  if (!user) return;
-  const body = await readBody(req);
-  const oldPw = String(body.old == null ? "" : body.old);
-  const next = String(body.next == null ? body.password : body.next);
-  if (!checkPassword(user, oldPw)) return send(res, 400, { error: "Current password galat hai" });
-  if (next.length < 6) return send(res, 400, { error: "Naya password kam se kam 6 characters ka ho" });
-  setPassword(user, next);
-  user.ver = (user.ver || 1) + 1;
-  persist();
-  return send(res, 200, { ok: true, token: issueToken(user) });
-}
+    const me = await auth(req);
+    if (!me) return send(res, 401, { error: "Login karo", login: true });
 
-function handleGetData(req, res) {
-  const user = requireUser(req, res);
-  if (!user) return;
-  send(res, 200, {
-    data: store.data,
-    ver: store.ver,
-    me: { id: user.id, name: user.name, role: user.role },
-    updatedAt: store.updatedAt
-  });
-}
-
-async function handlePutData(req, res) {
-  const user = requireUser(req, res);
-  if (!user) return;
-  const body = await readBody(req);
-  if (!body || typeof body.data !== "object" || body.data === null || Array.isArray(body.data)) {
-    return send(res, 400, { error: "data object chahiye" });
-  }
-  const base = Number(body.base);
-  if (Number.isFinite(base) && base !== store.ver) {
-    return send(res, 409, {
-      error: "Kisi aur ne data badal diya — reload karein",
-      conflict: true,
-      data: store.data,
-      ver: store.ver
-    });
-  }
-  const next = Object.assign({}, body.data);
-  // keep the schema keys the UI relies on
-  for (const k of ["w", "adv", "ex", "inc", "mp", "fa", "sh", "nl", "a", "t", "s", "cos"]) {
-    if (next[k] === undefined || next[k] === null) next[k] = k === "nl" || k === "a" ? {} : [];
-  }
-  if (!next.bud || typeof next.bud !== "object") next.bud = { cat: {}, mgr: {} };
-  if (!next.bud.cat || typeof next.bud.cat !== "object" || Array.isArray(next.bud.cat)) next.bud.cat = {};
-  /* the panel keys manager budgets 1-based by manager index: { "1": 5000 } */
-  if (!next.bud.mgr || typeof next.bud.mgr !== "object") next.bud.mgr = {};
-  if (Array.isArray(next.bud.mgr)) {
-    const o = {};
-    next.bud.mgr.forEach((v, i) => { if (i > 0 && v) o[String(i)] = v; });
-    next.bud.mgr = o;
-  }
-
-  store.data = next;
-  store.ver += 1;
-  store.updatedAt = nowIso();
-  persist();
-  return send(res, 200, { ver: store.ver, updatedAt: store.updatedAt });
-}
-
-/* ------------------------------------------------------------------ *
- * router
- * ------------------------------------------------------------------ */
-async function router(req, res) {
-  const url = new URL(req.url, "http://localhost");
-  const p = url.pathname.replace(/\/+$/, "") || "/";
-  const m = req.method.toUpperCase();
-
-  if (m === "OPTIONS") {
-    return send(res, 204, "", {
-      "Access-Control-Allow-Origin": req.headers.origin || "*",
-      "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type,Authorization",
-      "Access-Control-Max-Age": "86400"
-    });
-  }
-
-  if (p === "/api/health" && m === "GET") {
-    return send(res, 200, {
-      ok: true,
-      ver: store.ver,
-      uptime: Math.round(process.uptime()),
-      users: Object.keys(store.users).length,
-      store: STORE_MODE,
-      degraded: STORE_MODE === "postgres" ? dbDegraded : false,
-      lastStoreError: dbDegraded ? dbLastError : null
-    });
-  }
-  if (p === "/auth/login" && m === "POST") return handleLogin(req, res);
-  if (p === "/auth/logout" && m === "POST") return send(res, 200, { ok: true });
-  if (p === "/auth/me" && m === "GET") {
-    const user = requireUser(req, res);
-    if (!user) return;
-    return send(res, 200, { user: { id: user.id, name: user.name, role: user.role } });
-  }
-  if (p === "/data" && m === "GET") return handleGetData(req, res);
-  if (p === "/data" && m === "PUT") return handlePutData(req, res);
-  if (p === "/users" && m === "GET") return handleGetUsers(req, res);
-  if (p === "/users/act" && m === "POST") return handleUserAct(req, res);
-  if (p === "/auth/password" && m === "POST") return handlePassword(req, res);
-
-  if (p.startsWith("/auth/") || p.startsWith("/users") || p === "/data") {
-    return send(res, 405, { error: "Method not allowed" });
-  }
-
-  if (m === "GET" || m === "HEAD") return serveStatic(req, res, p);
-  return send(res, 404, { error: "Not found" });
-}
-
-const server = http.createServer((req, res) => {
-  router(req, res).catch((err) => {
-    const status = err && err.status ? err.status : 500;
-    if (status >= 500) console.error("[req]", req.method, req.url, err);
-    if (!res.headersSent) send(res, status, { error: err.message || "Server error" });
-    else res.end();
-  });
-});
-
-/* ------------------------------------------------------------------ *
- * boot
- * ------------------------------------------------------------------ */
-function boot() {
-  if (!SECRET) {
-    const secretFile = path.join(DATA_DIR, "secret.key");
-    try {
-      SECRET = fs.readFileSync(secretFile, "utf8").trim();
-    } catch (e) {}
-    if (!SECRET) {
-      SECRET = crypto.randomBytes(32).toString("hex");
+    /* A save may reuse the cached row when the client's base version matches it;
+       the audited commit below still does the real compare-and-swap. */
+    if (M === "PUT" && u === "/data") {
       try {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-        fs.writeFileSync(secretFile, SECRET, { mode: 0o600 });
-      } catch (e) {
-        console.warn("[boot] could not persist secret:", e.message);
+        const input = await body(req);
+        const cached = dataSnap.peek();
+        if (!cached || (cached.row?.ver || 0) !== Number(input.base)) dataSnap.fresh();
+      } catch (e) { dataSnap.fresh(); }
+    }
+    if (M === "POST" && u === "/statements/report") dataSnap.fresh();
+
+    if (await statementRoutes(req, res, u, M, me)) return;
+    if (await securityRoutes(req, res, u, M, me)) return;
+
+    if (M === "GET" && u === "/me") return send(res, 200, { user: pub(me) });
+
+    if (M === "POST" && u === "/auth/password") {
+      const d = await body(req);
+      if (!same(hp(d.old || "", me.salt), me.h)) return send(res, 400, { error: "Current password galat hai" });
+      if (String(d.next || "").length < 6) return send(res, 400, { error: "Naya password kam se kam 6 akshar ka ho" });
+      await saveUsers(l => {
+        const x = l.find(y => y.id === me.id);
+        x.salt = crypto.randomBytes(8).toString("hex");
+        x.h = hp(d.next, x.salt);
+        x.av = (x.av || 0) + 1;
+        return { ok: true };
+      }, me, "password-change");
+      return send(res, 200, { ok: true });
+    }
+
+    if (M === "POST" && u === "/send") {
+      SC.writer(me);
+      const d = await body(req);
+      const { env } = await SECURITY.readData(me);
+      const worker = (env.data.w || []).find(w => String(w.id) === String(d.workerId));
+      if (!worker || !SC.can(me, worker.c)) return send(res, 403, { error: "Worker/company access denied." });
+      if (!CH[d.channel]) return send(res, 400, { error: "Unknown channel" });
+      if (!has[d.channel]()) return send(res, 400, { error: d.channel + " is not set up on the server" });
+      if (!d.to || !d.pdf) return send(res, 400, { error: "Missing recipient or PDF" });
+      await CH[d.channel](d);
+      return send(res, 200, { ok: true });
+    }
+
+    if (u.startsWith("/users")) {
+      if (me.role !== "super") return send(res, 403, { error: "Sirf Super Admin" });
+      if (M === "GET" && u === "/users") {
+        return send(res, 200, { users: (await users()).list.map(pub).sort((a, b) => (b.status === "pending") - (a.status === "pending")) });
+      }
+      if (M === "POST" && u === "/users/add") {
+        const d = await body(req), n = normId(d.id);
+        if (!n || String(d.password || "").length < 6) return send(res, 400, { error: "Sahi Gmail/number aur 6+ akshar ka password do" });
+        const r = await saveUsers(l => {
+          if (findU(l, d.id)) return { err: "Pehle se registered hai" };
+          const salt = crypto.randomBytes(8).toString("hex");
+          l.push({ id: crypto.randomBytes(6).toString("hex"), name: String(d.name || "").trim().slice(0, 40) || "User", ...n, salt, h: hp(d.password, salt), role: "admin", status: "active", at: new Date().toISOString() });
+          return { ok: true };
+        }, me, "user-create");
+        return r.err ? send(res, 400, { error: r.err }) : send(res, 200, r);
+      }
+      if (M === "POST" && u === "/users/act") {
+        const d = await body(req);
+        const r = await saveUsers(l => {
+          const x = l.find(y => y.id === d.uid);
+          if (!x) return { err: "User nahi mila" };
+          if (d.act === "approve") { x.status = "active"; x.role = "admin"; }
+          else if (d.act === "block") { if (x.id === me.id) return { err: "Apne aap ko block nahi kar sakte" }; x.status = "blocked"; }
+          else if (d.act === "unblock") x.status = "active";
+          else if (d.act === "reset") {
+            if (String(d.value || "").length < 6) return { err: "Password kam se kam 6 akshar ka ho" };
+            x.salt = crypto.randomBytes(8).toString("hex");
+            x.h = hp(d.value, x.salt);
+          } else if (d.act === "remove") { if (x.id === me.id) return { err: "Apne aap ko remove nahi kar sakte" }; l.splice(l.indexOf(x), 1); }
+          else return { err: "Unknown action" };
+          x.av = (x.av || 0) + 1;
+          return { ok: true };
+        }, me, "user-" + d.act);
+        return r.err ? send(res, 400, { error: r.err }) : send(res, 200, r);
       }
     }
-  }
-  if (STORE_MODE === "postgres") {
-    loadStorePg()
-      .catch((e) => {
-        console.error("[store] postgres unavailable:", e.message, "— falling back to file");
-        loadStoreFile();
-      })
-      .finally(listen);
-  } else {
-    loadStoreFile();
-    listen();
-  }
-}
 
-function listen() {
-  if (!store.ver) persist();
-  server.listen(PORT, HOST, () => {
-    console.log("JBB PANEL running on http://" + HOST + ":" + PORT);
-    console.log(
-      "Store: " +
-        (STORE_MODE === "postgres" ? "postgres (table " + PG_TABLE + ")" : DATA_FILE) +
-        " (ver " + store.ver + ")"
-    );
+    if (M === "GET" || M === "HEAD") return serveStatic(req, res, u);
+    return send(res, 404, { error: "Not found" });
+  } catch (e) {
+    send(res, e.status || 500, { error: e.status ? e.message : "Server operation failed. No unconfirmed change should be treated as saved." });
+  }
+});
+
+function boot() {
+  if (!fs.existsSync(path.join(PUB, "index.html"))) {
+    console.error("[boot] public/index.html is missing. Run `npm run build` (or `npm start`, which builds first).");
+    process.exit(1);
+  }
+  STORE.seed();
+  if (!HAS_DB) console.log("[boot] SUPABASE_URL / SUPABASE_KEY not set — running in local/demo mode (data/store.json)");
+  app.listen(PORT, HOST, () => {
+    console.log("JBB PANEL running on http://" + HOST + ":" + PORT + "  (" + (HAS_DB ? "supabase" : "file/demo") + ")");
+    /* warm the snapshots so the first screen is served from memory */
+    Promise.all([dataSnap.get(), usersSnap.get()]).catch(e => console.error("[boot] warm-up failed:", e.message));
   });
 }
 
 if (require.main === module) boot();
-
-module.exports = { server, boot, getStore: () => store };
+module.exports = { app, boot, dataSnap, usersSnap };

@@ -1,21 +1,24 @@
-# Render Blueprint — one-click web server
+# Render Blueprint — the JBB PANEL web server (Node, no dependencies).
 #
-# IMPORTANT: this blueprint deliberately does NOT create a Render Postgres.
-# Render's free database is DELETED 30 days after creation (plus a 14-day grace
-# period), so it is not a permanent free option. Data would be destroyed.
-#
-# Instead this deploy the server only, and you paste a connection string from a
-# genuinely free, non-expiring Postgres (Neon). See FREE-DATABASE.md.
+# Data lives in Supabase: table `kv` (keys `data` and `users`) plus the
+# hash-chained `crm_audit` ledger, written only through the `crm_secure_commit`
+# function. This is the same schema the live CRM uses.
 #
 # How to use:
-#   1. Create the free DB first:  FREE-DATABASE.md  (~2 min, no card)
-#   2. Go to https://render.com/deploy?repo=https://github.com/akash4447777-dev/jbb-panel-new
-#   3. Sign in with GitHub, click Apply
-#   4. When prompted, paste DATABASE_URL = your Neon connection string
+#   1. Go to https://render.com/deploy?repo=https://github.com/akash4447777-dev/jbb-panel-new
+#   2. Fill in the values marked "sync: false" below; for an existing
+#      deployment, also replace the generated signing keys with its original keys.
+#   3. Click Apply. The first request warms the data snapshot.
 #
-# Without DATABASE_URL the server still runs, using file storage. On Render's
-# ephemeral disk that data is lost on every redeploy — fine for a demo, not for
-# real records.
+# Moving an existing CRM deployment to this repository? Keep the two secrets:
+#   AUTH_SECRET         old login tokens stay valid only with the same value.
+#   AUDIT_SIGNING_KEY   must be the key the existing audit chain was signed
+#                       with, otherwise the server refuses to read the ledger
+#                       ("Audit signature mismatch") and blocks every write.
+#
+# Without SUPABASE_URL / SUPABASE_KEY the server starts in demo mode with a
+# local file store (data/store.json). On Render's ephemeral disk that data is
+# lost on every redeploy — fine for a demo, not for real records.
 
 services:
   - type: web
@@ -24,19 +27,27 @@ services:
     plan: free
     region: oregon
     branch: main
-    buildCommand: npm install --omit=dev
+    buildCommand: npm install --omit=dev && npm run build
     startCommand: node server.js
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
       - key: NODE_VERSION
         value: "20"
-      - key: STORE_MODE
-        value: postgres
-      # Paste your Neon / Supabase / Aiven connection string here in the Render
-      # dashboard. Must include ?sslmode=require for Neon.
-      - key: DATABASE_URL
+      # https://<project-ref>.supabase.co  (Project settings → API)
+      - key: SUPABASE_URL
         sync: false
-      # Signs login tokens. Set explicitly so tokens survive redeploys.
-      - key: JBB_SECRET
+      # the service_role key (Project settings → API). Never the anon key:
+      # anon has no access to kv / crm_audit by design.
+      - key: SUPABASE_KEY
+        sync: false
+      # 32+ random characters. Signs login tokens.
+      - key: AUTH_SECRET
         generateValue: true
+      # 32+ random characters, different from AUTH_SECRET. Signs audit events.
+      - key: AUDIT_SIGNING_KEY
+        generateValue: true
+      # The Super Admin's Gmail or 10-digit mobile, exactly as stored in users.
+      # Required in Supabase mode so the first account can be registered.
+      - key: OWNER
+        sync: false

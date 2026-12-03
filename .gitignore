@@ -5,6 +5,9 @@ node_modules/
 data/
 *.tmp
 
+# build output of tools/build.js (rebuilt by `npm run build`, CI and Render)
+public/
+
 # logs & OS noise
 *.log
 npm-debug.log*
